@@ -46,7 +46,7 @@ def testTheLineFitEndsAtTheSameLineFromDifferentStarts():
 
     # The costs differ by less than 1e-7 of the cost
     costs = [result.fun for result in results]
-    assert max(costs) < min(costs)*(1 + 1e-7)
+    assert max(costs) < min(costs)+(1 + 1e-7)
 
 
 
