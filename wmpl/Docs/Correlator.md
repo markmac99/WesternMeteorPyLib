@@ -28,6 +28,7 @@ trajectories in `processed_trajectories.json`, see
 - [Stopping and restarting](#stopping-and-restarting)
 - [Command line reference](#command-line-reference)
 - [Inspecting the databases with CorrelateDB](#inspecting-the-databases-with-correlatedb)
+- [The history of the trajectory IDs](#the-history-of-the-trajectory-ids)
 - [Troubleshooting](#troubleshooting)
 
 ---
@@ -64,7 +65,7 @@ Solving a meteor is done in three stages:
    station), and the intersection of the two planes of the lines of sight gives a plausible meteor:
    it begins between 50 and 150 km and ends between 20 and 130 km, below where it began, the
    average velocities measured by the two stations differ by no more than `--maxveldiff` percent, and
-   their mean is between 3 and 73 km/s. A group of paired observations is a candidate. Two
+   their mean is between 3 and 75 km/s. A group of paired observations is a candidate. Two
    candidates are compared by the mean times of their reference observations (the last observation
    of each candidate). If these are within `--maxtoffset` seconds and the candidates share two or more
    observations, they are merged; if they share only one observation, they are merged only if their
@@ -124,6 +125,17 @@ change which must stay consistent between the files on disk and the databases (s
 replacing an old trajectory with a rebuilt one, importing results from a child) is done while
 holding a lock, the file `.import.lock` in `--dbdir`. Only one process holds it at a time, and the
 others wait.
+
+Before such a change begins, it is written down in a journal, the table `publish_journal` in
+`trajectories.db`. The files of a new solution are first written to a hidden folder next to the other
+solutions of the same day, e.g. `trajectories/2026/202612/20261213/.publishing_3f2a9c1e`. Once they are
+complete, the old solution is removed, the folder is moved into its place, and the databases and the Monte
+Carlo queue are updated. The entry is removed from the journal at the end. If the process is killed in
+between, the change is finished or undone later, see [After a crash](#after-a-crash).
+
+The reports of the trajectories do not read these hidden folders. If your own scripts read or copy
+`trajectories/`, let them skip the folders whose names begin with a dot, otherwise they can find a meteor
+twice.
 
 A trajectory which is being solved by one process is claimed in the database, so another process
 does not rebuild it at the same time. New observations of a trajectory which is in the Monte Carlo
@@ -257,14 +269,16 @@ the stage to the file name:
 | `3` | `_simplemc` |
 | `0` or `7` | `_full` |
 
-## Final trajectory heights and station separation
+## Final trajectory heights, speed and station separation
 
-The correlator checks the heights above mean sea level of each simple and Monte Carlo solution before
-saving it or sending it to the geocentric pipeline. The begin height must be 50-200 km and the end height
-10-200 km, including the endpoints. At least two stations used in the final fit must be 5 km or more
-apart. Nearby cameras may still contribute when another retained station provides that separation.
-If adding observations puts a solution outside the limits, the previous solution stays in place. If a
-Monte Carlo result fails the check in mode 2, the simple solution stays in place.
+The correlator checks the heights above mean sea level and the average speed of each simple and Monte Carlo
+solution before saving it or sending it to the geocentric pipeline. The begin height must be 50-200 km, the
+end height 10-200 km and the average speed 3-75 km/s, including the endpoints. A meteor bound to the Sun can
+reach 73.6 km/s in early January, when the Earth is the fastest, and the rest is a margin for the measurement
+errors. At least two stations used in the final fit must be 5 km or more apart. Nearby cameras may still
+contribute when another retained station provides that separation. If adding observations puts a solution
+outside the limits, the previous solution stays in place. If a Monte Carlo result fails the check in mode 2,
+the simple solution stays in place.
 
 ## Objects bound to the Earth
 
@@ -277,7 +291,7 @@ handles them as it always has: the simple solution is saved in `trajectories/`, 
 rejects it with `The orbit could not be computed!`. Only the GMN main server runs with `--geocentric`.
 
 A simple solution whose speed before the atmosphere (`v_inf`) is below the escape velocity at its
-reference point, and whose average speed is in the accepted range of 3-73 km/s, is not saved in
+reference point, and whose average speed is in the accepted range of 3-75 km/s, is not saved in
 `trajectories/` and not handed to the Monte Carlo stage. The solution is saved into the queue of the
 geocentric pipeline instead, as `geocentric/queue/<traj_id>_trajectory.pickle` under `--outdir`, and its
 observations are marked as paired, as they belong to this object. It is not in the trajectories
@@ -341,9 +355,10 @@ The correlator keeps its state in SQLite databases in `--dbdir`:
 | Database | What it holds |
 | :--- | :--- |
 | `observations.db` | The observations which are paired into a trajectory (`paired_obs`) |
-| `trajectories.db` | Every trajectory with its observations and the path of its folder (`trajectories`), the trajectories which failed to solve (`failed_trajectories`), the observations which failed to extend an existing trajectory (`rejected_obs`), and when each day of `trajectories/` was last checked (`disk_sync`) |
+| `trajectories.db` | Every trajectory with its observations and the path of its folder (`trajectories`), the trajectories which failed to solve (`failed_trajectories`), the observations which failed to extend an existing trajectory (`rejected_obs`), when each day of `trajectories/` was last checked (`disk_sync`), and the changes which are being made now (`publish_journal`) |
 | `candidates.db` | The candidates written to `candidates/` and whether they were solved |
 | `ingest.db` | The observations read from the night folders, only with `--ingestcache` |
+| `trajectory_ids.db` | All trajectory IDs and which ID replaced which, only if it is [filled separately](#the-history-of-the-trajectory-ids). With `--trialids`, also the [permanent IDs on trial](#the-trial-of-the-permanent-ids) |
 
 The databases are split because SQLite allows only one writer at a time, so the stages block each
 other less. They use write-ahead logging, which does not work on network file systems such as NFS
@@ -363,6 +378,24 @@ them clears them when it starts: the Monte Carlo process (`--mcmode 2`) clears t
 trajectories, and a process which only solves candidates (`--mcmode 1`) clears the flags of the
 candidates. The other values of `claim_owner` are used in distributed processing and are described in
 [distributed processing](CorrelatorDistributed.md#claims-in-the-database).
+
+Every trajectory also has a version (`traj_version`), which will count the solutions with the same ID. All
+trajectories have version 1 now, as a new solution of a meteor still gets a new ID. The version is empty in rows
+from before this column was added, which also means 1.
+
+If there are several solutions with the same ID, the one with the highest version is used:
+
+- Files, Monte Carlo results and uploads of an older solution do not replace a newer one, and their end does not
+  release the claim of the newer one. Such an upload is discarded.
+- The queued input of an older solution is moved to `phase1/processed`.
+- An older folder found on the disk is deleted if the folder of the newer solution exists.
+- An observation which did not extend one solution is tried again with the next one.
+
+The number of observations only decides between solutions with the same version.
+
+The column is added when the database is first opened by a version of WMPL which has it. The file
+also keeps the version of its tables. **A database which was written by a newer version of WMPL is not
+opened**, as the older one could damage it.
 
 Old records are removed at the start of every pass of a process which finds candidates (`--mcmode`
 `4`, `5` or `7`), so that only one process does it. Records older than 21 days, or older than the
@@ -593,7 +626,8 @@ ls /data/rms_data/phase1/*.pickle | wc -l
 Stop a process with CTRL-C, or by sending it `SIGINT`. It logs `CTRL-C pressed, exiting
 gracefully....`, stops the worker processes and exits. A process can be stopped at any point:
 
-- A solution is either saved completely, with its files and database records, or not at all.
+- A solution is either saved completely, with its files and database records, or not at all, see
+  [After a crash](#after-a-crash).
 - Claims left by a stopped process are cleared when the correlator starts again, and the candidates
   and simple solutions which were being worked on are picked up again.
 - Observations are marked as paired only after their solution is saved, so nothing is lost; at worst
@@ -605,6 +639,61 @@ processes, update the code, and start them again.
 If a process is stopped while it solves, the meteors of that bin may be grouped slightly differently
 after the restart than they would have been without the interruption, because a part of the bin was
 already saved. This is normal and happens in the same way when data arrives late.
+
+### After a crash
+
+If a process is killed while it publishes a solution, start the correlator again. Nothing has to be
+repaired by hand. The change which was open is taken from the journal and:
+
+- **finished**, if the files of the new solution were complete. The old solution is removed and the new one
+  takes its place.
+- **undone**, if they were not. The incomplete files are deleted, the old solution stays, and the meteor is
+  solved again in one of the next passes.
+
+This is done when a process starts, and also when another process which is still running publishes its next
+solution. The removal of duplicate solutions is always finished. The import of a solution from a child node
+is finished if its files can still be read, otherwise it is imported again an hour later.
+
+The log then has a line like one of these:
+
+```
+finished the publication of 20261213021949_yyGPp begun at 2026-12-24 06:00:12 UTC, which was interrupted
+undid the publication of 20261213021949_yyGPp begun at 2026-12-24 06:00:12 UTC, which was interrupted
+```
+
+They are only for information. Other lines may need your attention:
+
+| Line | Meaning |
+| :--- | :--- |
+| `unable to finish or undo ..., trying again later` | The disk or a database cannot be read or written. It is tried again with every following publication. Correct the reason given in the line, e.g. free some disk space |
+| `the trajectory folder in ... was not found` | The disk with the trajectories is not mounted. The changes are finished or undone when it is back |
+| `the journal entry N ... is damaged and is set aside` | The entry cannot be used and stays in the journal with the status `0`. The other changes are not affected. The [disk checks](#disk-checks) correct the folders and the rows of the change, but its observations may stay paired |
+| `not deleting ..., which is not the folder of a solution` | The path of a removed solution in the database is damaged. Its folder may still be there |
+
+While the correlator runs, one entry in the journal is normal. To see the entries:
+
+``` bash
+sqlite3 -readonly /home/user/traj_db/trajectories.db "select * from publish_journal"
+```
+
+Do not delete the entries with the status `1` or the hidden folders by hand, the correlator removes both. A
+hidden folder which is not in the journal, e.g. if the databases were deleted after a crash, is deleted by
+the disk check of its day when it is older than a day.
+
+If the process is killed while it adds a station to an existing solution, that solution stays valid, but its
+observations may be solved once more. The result is then discarded, and the observations are marked as paired
+again (`pairing [...] again, a valid trajectory uses them`).
+
+After a power failure, the files written in the last seconds may be damaged. If the `.pickle` file of the
+open solution cannot be read, its observations are free again and the meteor is solved again. Damaged
+reports and plots are not noticed.
+
+A new solution of an object [bound to the Earth](#objects-bound-to-the-earth) is put into the queue of the
+geocentric pipeline before the journal is written. If the process is killed just then, the old solution
+stays until the meteor is solved again in the next pass.
+
+A version of WMPL without the journal ignores it. Before going back to such a version after a crash, start
+the current one once, so nothing is left open.
 
 ## Command line reference
 
@@ -620,7 +709,7 @@ python -m wmpl.Trajectory.CorrelateRMS --help
 | `-m`, `--minerr` | Fit error in arcsec below which a station is never rejected. `30` by default. |
 | `-M`, `--maxerr` | Fit error in arcsec above which a station is rejected. `180` by default. |
 | `-v`, `--maxveldiff` | Largest difference between the velocities measured by two stations, in percent. `25` by default. |
-| `-p`, `--velpart` | Fraction of the points from the beginning of the meteor at which the fit of the initial velocity starts. `0.4` by default. Not used by the drag-coupled solver. |
+| `-p`, `--velpart` | Fraction of the points from the beginning of the meteor at which the fit of the initial velocity starts. `0.25` by default. Not used by the drag-coupled solver. |
 | `--dragfit` | Use the drag-coupled solver: `on` for all meteors (default), `auto` only for meteors with gaps, shallow or long deep tracks, `off` never. See [Trajectory.md](Trajectory.md#drag-coupled-timing-and-initial-velocity-estimation). |
 | `--drag-initial-velocity-method` | How the drag-coupled solver estimates the deceleration at the beginning of faint meteors. `early_decel_from_late_drag` by default, which needs no photometry. |
 | `-x`, `--maxstations` | Use only the best N stations in a solution, `-1` for all. `15` by default. |
@@ -635,6 +724,7 @@ python -m wmpl.Trajectory.CorrelateRMS --help
 | `--cpucores` | Cores used by the Monte Carlo procedure. `-1` (all cores) by default. |
 | `--solvecores` | Worker processes which fit the simple solutions in parallel, see [Parallel solving](#parallel-solving). `1` by default. |
 | `--ingestcache` | Keep the observations read from the night folders in `ingest.db`, see [The ingest cache](#the-ingest-cache). |
+| `--trialids` | Record which permanent ID every published solution would get, without using it, see [The trial of the permanent IDs](#the-trial-of-the-permanent-ids). |
 | `--maxtrajs` | Most candidates or simple solutions loaded in one pass by a `1` or `2` process in `--auto` mode. `1000` by default. |
 | `--dbdir` | Folder of the databases, on a local disk. The data directory by default. |
 | `--outdir` | Folder of the output. The data directory by default. |
@@ -655,8 +745,8 @@ the command line to look into the databases.
 | Option | Description |
 | :--- | :--- |
 | `--dir_path` | Folder of the databases (`--dbdir`). |
-| `--database` | `observations`, `trajectories` or `candidates`. |
-| `--action` | `status`, `describe`, `purge`, `execute` or `copy`. |
+| `--database` | `observations`, `trajectories`, `candidates` or `trajectory_ids`. |
+| `--action` | `status`, `describe`, `purge`, `execute` or `copy`. For `trajectory_ids`, `status`, `fill` or `lookup`, see [The history of the trajectory IDs](#the-history-of-the-trajectory-ids), or `report`, see [The trial of the permanent IDs](#the-trial-of-the-permanent-ids). |
 | `--stmt` | SQL statement for `--action execute`. |
 | `-r`, `--timerange` | Time range for `purge` and `copy`, as `"(YYYYMMDD-HHMMSS,YYYYMMDD-HHMMSS)"`. |
 | `--logdir` | Folder of the log. A `logs` folder next to the databases by default. |
@@ -678,12 +768,213 @@ python -m wmpl.Trajectory.CorrelateDB --dir_path /home/user/traj_db --database t
 
 `execute` and `purge` change a live database, so stop the correlator first unless you only read.
 
+## The history of the trajectory IDs
+
+A trajectory gets a new ID every time it is solved again, e.g. when a station uploads its data late. The
+removed rows of `trajectories.db` still show which ID was replaced by which, but they are deleted 21 days
+after the meteor, or moved to the monthly archives. `trajectory_ids.db` keeps this record for good. The correlator does
+not make this database and never reads it. It is made and filled with a separate command. Once it exists, the
+correlator adds every solution which replaces another one, with the link between their IDs, when it publishes
+it.
+
+It has the following tables:
+
+| Table | What it holds |
+| :--- | :--- |
+| `ids` | Every ID, with the status `1` if it is valid and `0` if it was removed |
+| `observations` | The observations of every ID, with the station, the mean time as a Julian date, and `ignored` set to `1` if the solver rejected the observation |
+| `links` | The old and the new ID, the kind of the change, and the date (UTC) when it was recorded. This is the date of the publication if the correlator recorded it, and otherwise the date of the run which filled the database |
+
+Two solutions are of the same meteor if they used the same observation, or if the new one considered all
+the observations which the old one used and rejected them. The kinds are:
+
+| `kind` | Meaning |
+| :--- | :--- |
+| `replaced` | The meteor was solved again |
+| `merged` | The new ID also replaced an ID with other observations, or it existed before and was kept |
+| `split` | The observations of the old ID are now in several solutions |
+
+If another solution only rejected some of the observations of a removed ID, it can be of another meteor,
+so they are not linked. An ID which was removed and never solved again has no link either, and neither have
+old solutions without the IDs of their observations. An object whose published solution was later handed over
+to the [geocentric pipeline](#objects-bound-to-the-earth) is also shown as removed and not replaced.
+
+### Filling it every hour
+
+Run this every hour, e.g. with cron, as the same user as the correlator:
+
+``` bash
+python -m wmpl.Trajectory.CorrelateDB --dir_path /home/user/traj_db --database trajectory_ids \
+    --action fill
+```
+
+The correlator can keep running, as `trajectories.db` is opened read-only and only for a moment. A run
+which was interrupted is completed by the next one. It adds the new meteors, the solutions of the child
+nodes and the removed duplicates. It also adds the links which the correlator could not write, e.g. as the
+database was locked (the log then says `unable to record that ... replaced ...`).
+
+An ID which is removed and overwritten between two runs is only missing if the correlator could not write its
+link, as a new solution with the same reference time overwrites the row of the old one. This is why once a day
+is not often enough.
+
+The first time, give the monthly archives too, from the oldest to the newest. Unpacked backups of
+`trajectories.db` can be given in the same way:
+
+``` bash
+python -m wmpl.Trajectory.CorrelateDB --dir_path /home/user/traj_db --database trajectory_ids \
+    --action fill --archives /home/user/traj_db/202610_trajectories.db /home/user/traj_db/202611_trajectories.db
+```
+
+The archives written before this command was added are not in the order in which the solutions were saved. The
+current ID is still right for their IDs, but the kinds and the order of the changes in between may not be, and a
+valid ID can rarely be shown as replaced if another solution rejected all its observations.
+
+A database with 160 000 trajectories takes about half a minute the first time and a few seconds
+afterwards, and `trajectory_ids.db` needs about 600 bytes for every ID. It is never purged and cannot be
+made again from the other databases, so back it up, and keep it when the other databases are deleted to
+process everything again.
+
+### Looking up an ID
+
+Give any old or current ID:
+
+``` bash
+python -m wmpl.Trajectory.CorrelateDB --dir_path /home/user/traj_db --database trajectory_ids \
+    --action lookup --traj_id 20261213021949_yyGPp
+```
+
+```
+Current ID: 20261213021949_snCw0
+20261213021949_IX4dO -> 20261213021949_yyGPp  replaced  2026-12-24 06:00:12
+20261213021949_yyGPp -> 20261213021949_XA2tC  replaced  2026-12-24 06:00:12
+20261213021949_XA2tC -> 20261213021949_mGMWU  replaced  2026-12-24 06:00:12
+20261213021949_mGMWU -> 20261213021949_snCw0  replaced  2026-12-24 06:00:12
+```
+
+There are two current IDs if the solution was split, and none if it was removed and not replaced.
+`--action status` prints the number of the IDs and links.
+
+## The trial of the permanent IDs
+
+One meteor should have one ID which does not change when stations are added. The rules for such permanent IDs
+are ready, but the correlator does not use them yet. With `--trialids` it only records which permanent ID
+every solution would get, so that the rules can be checked on real data. The IDs in use, the reports, the
+folders and `trajectories.db` stay the same as without it.
+
+The rules are:
+
+- A solution which replaces another one keeps its ID, whatever stations were added or rejected.
+- It also gets the ID of another solution which is not valid any more, if it uses the first observation of
+  that ID, or has more than half of its observations (used or rejected).
+- If there are several such IDs, the one with the earliest first observation stays. If two of them have the same
+  first observation, the older one stays. The other ones are merged into it.
+- If there is none, a new ID is made from the time and a hash of the earliest observation, also if the solver
+  rejected it. If some observations had an ID before, the new one is recorded as split from it.
+- An ID never goes to a solution while another valid one has it. If the clean-up removes a duplicate or an
+  overlapping solution, its ID goes to the kept one by the same rules.
+
+The first observation of an ID is the earliest one when the ID is made. A station with an earlier observation
+which is added later does not change it.
+
+### Running the trial
+
+1. [Fill `trajectory_ids.db`](#filling-it-every-hour), if it does not exist yet. The trial does not make it.
+2. Stop the correlator, and add `--trialids` to the command of **every** process of the parent, also of the
+   Monte Carlo stage, as any of them can finish a publication which was interrupted. Child nodes do not need
+   it and ignore it.
+3. Let it run for about a week. The hourly filling goes on as before.
+4. Print the report (see below). To end the trial, start the correlator without the option.
+
+The log gets a line only for a merge, a split or a solution to look at:
+
+```
+trial of the permanent IDs: 20261214084413_cEltF gets 20261214084413_NP2XB; has 2 of the 2 observations of 20261214084418_Ynwqz, which is still valid as 20261214084418_ChNoF
+```
+
+If the database is missing, damaged or locked for more than 5 s, the solutions are published as always. The log
+then says `unable to record the permanent ID of ... in the trial`, only once for every kind of error, and the
+rest of the pass does not wait for the database again. The solutions of that time are listed in the report as
+valid solutions without a permanent ID.
+
+Recording takes about 3 ms for every solution on a local disk, or half a minute a day for 10 000 solutions,
+and `trajectory_ids.db` grows by about 600 bytes for each. The trial has its own tables in it, which nothing
+else reads:
+
+| Table | What it holds |
+| :--- | :--- |
+| `trial_ids` | Every permanent ID and its first observation |
+| `trial_solutions` | The permanent ID of every ID in use, `adopted` set to `1` for a solution from before the trial, which keeps its ID as the permanent one, and a `note` if it has to be looked at |
+| `trial_observations` | The permanent ID to which every observation leads |
+| `trial_links` | The merged and split permanent IDs |
+
+To begin a new trial, stop the correlator and delete these tables:
+
+``` bash
+sqlite3 /home/user/traj_db/trajectory_ids.db "drop table if exists trial_ids; \
+    drop table if exists trial_solutions; drop table if exists trial_observations; \
+    drop table if exists trial_links"
+```
+
+### Reading the report
+
+``` bash
+python -m wmpl.Trajectory.CorrelateDB --dir_path /home/user/traj_db --database trajectory_ids \
+    --action report
+```
+
+The correlator can keep running. The report of the solutions which the GMN server published from 1 to 24
+December 2026 begins with:
+
+```
+    159486 solutions with a permanent ID
+    139636 permanent IDs
+     17821 permanent IDs whose meteor had several IDs until now
+        19 merged permanent IDs
+        25 split permanent IDs
+        61 solutions to look at
+        55 permanent IDs without a valid solution
+         1 permanent IDs lost when their solution was replaced
+         0 permanent IDs shared by several valid solutions, should be 0
+         0 valid solutions since the trial began without a permanent ID, should be 0
+         0 valid solutions from before the trial without a permanent ID
+```
+
+| Line | Meaning |
+| :--- | :--- |
+| `permanent IDs whose meteor had several IDs until now` | The meteors for which the permanent ID stayed the same while the ID in use changed |
+| `merged permanent IDs` | IDs which were given up for an earlier one, as two solutions became one |
+| `split permanent IDs` | New IDs of solutions with observations which had another ID before |
+| `solutions to look at` | Solutions with observations of another ID which is still valid, which got an ID without using its first observation, or which use none of the observations of the solution they replaced |
+| `permanent IDs without a valid solution` | The solution was removed and not solved again, as for the IDs in use |
+| `permanent IDs lost when their solution was replaced` | The solution was removed in favour of another one, which has too few of its observations to get the ID. Check whether it is the same meteor |
+| `shared by several valid solutions` | Two meteors with one ID, which is an error in the rules |
+| `valid solutions since the trial began without a permanent ID` | The trial was off, or the database could not be written. If there are many, check that every process has the option and look for errors in the log |
+| `valid solutions from before the trial` | They get a permanent ID when they are solved again |
+
+All cases behind these lines are listed below the counts, except the solutions from before the trial and the
+first and third line. To check a case, look up the stations and the times of its solutions. Two meteors a few
+seconds apart, or two detections of one station, should have two permanent IDs, and the same meteor only one:
+
+``` bash
+sqlite3 /home/user/traj_db/trajectory_ids.db "select t.traj_id, t.perm_id, o.obs_id, o.ignored \
+    from trial_solutions t join observations o on o.traj_id=t.traj_id \
+    where t.perm_id in ('20261214084413_NP2XB', '20261214084418_Ynwqz') order by t.traj_id, o.obs_id"
+```
+
 ## Troubleshooting
 
 ### The databases are on a network disk
 
 SQLite does not work reliably there. Stop the correlator, move the `*.db` files (with their `-wal` and
 `-shm` files, if any) to a local disk, and give that folder as `--dbdir`.
+
+### "was written by a newer version of WMPL"
+
+`trajectories.db` was already used by a newer WMPL, and this process is an older one. Update WMPL and
+start the process again. All processes which use the same `--dbdir` need the same version.
+
+**Always update a parent computer before its child nodes.** It skips a child node with newer tables until it
+is updated itself, see [Versions of the children](CorrelatorDistributed.md#versions-of-the-children).
 
 ### `database is locked` errors
 

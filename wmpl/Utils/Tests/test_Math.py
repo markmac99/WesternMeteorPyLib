@@ -7,10 +7,11 @@ Run with pytest:
 from __future__ import print_function, division, absolute_import
 
 import numpy as np
+import scipy.stats
 
 from wmpl.Utils.Math import medianStddev, circPercentile, findClosestPoints, findClosestPoints_vect, \
-    isGraphConnected, weightedMedian, integratedAutocorrTime, hermiteInterpolate, percentileSigma, \
-    boundaryDistance, circularInterval
+    isGraphConnected, weightedMedian, weightedQuantiles, integratedAutocorrTime, hermiteInterpolate, \
+    percentileSigma, boundaryDistance, circularInterval, jackknifeInterval, boundedLeastSquaresStep
 
 
 
@@ -44,6 +45,27 @@ def testWeightedMedian():
     x_grid = np.linspace(-3, 3, 6001)
     cost = [np.sum(weights*np.abs(x - x_val)) for x_val in x_grid]
     assert abs(weightedMedian(x, weights) - x_grid[np.argmin(cost)]) < 1e-3
+
+
+
+def testWeightedQuantiles():
+    """ Check the weighted quantiles against the ones of repeated values and of a known distribution. """
+
+    rng = np.random.RandomState(1)
+    x = rng.normal(0, 1, 101)
+    quantiles = [0.025, 0.16, 0.5, 0.84, 0.975]
+
+    # Equal weights, of which only the ratios matter, and values without a weight
+    expected = np.quantile(x, quantiles, method='hazen')
+    assert np.allclose(weightedQuantiles(x, np.full(101, 0.3), quantiles), expected, rtol=1e-12)
+    assert np.allclose(weightedQuantiles(np.append(x, [50.0, -50.0]), np.append(np.ones(101), [0, 0]), \
+        quantiles), expected, rtol=1e-12)
+    assert weightedQuantiles([1.0, 7.0], [0.0, 2.0], 0.1) == 7.0
+
+    # Uniform values with the weights of a normal distribution
+    x = rng.uniform(-6, 6, 200000)
+    values = weightedQuantiles(x, np.exp(-0.5*x**2), quantiles)
+    assert np.allclose(values, scipy.stats.norm.ppf(quantiles), atol=0.02)
 
 
 
@@ -177,6 +199,29 @@ def testIntegratedAutocorrTime():
 
 
 
+def testJackknifeIntervalOfTheMeanIsTheStudentInterval():
+    """ The jackknife interval of the mean of a sample is the Student's t interval of the mean, as the
+        jackknife standard error of the mean is the standard error of the sample over sqrt(n).
+    """
+
+    rng = np.random.RandomState(1)
+    sample = rng.normal(10.0, 2.0, 8)
+    n = len(sample)
+
+    # Mean of the sample without every value in turn
+    means_without = np.array([np.mean(np.delete(sample, i)) for i in range(n)])
+
+    half_width = scipy.stats.t.ppf(0.975, n - 1)*np.std(sample, ddof=1)/np.sqrt(n)
+    lower, upper = jackknifeInterval(np.mean(sample), means_without, ci=95.0)
+
+    assert np.isclose(lower, np.mean(sample) - half_width)
+    assert np.isclose(upper, np.mean(sample) + half_width)
+
+    # One value gives no interval
+    assert np.all(np.isnan(jackknifeInterval(10.0, [10.0])))
+
+
+
 def testHermiteInterpolationOfACubicIsExact():
     """ Hermite interpolation reproduces a cubic polynomial and its derivative exactly, also from a grid stored
         in reverse order.
@@ -244,13 +289,49 @@ def testCircularIntervalIsOneArc():
 
 
 
+def testBoundedLeastSquaresStep():
+    """ Check the least-squares step against the exact solution and a grid of the steps inside of the box. """
+
+    rng = np.random.default_rng(1)
+    jacobian = rng.normal(size=(20, 2))
+    residuals = rng.normal(size=20)
+    step_max = np.array([10.0, 10.0])
+
+    exact = -np.linalg.lstsq(jacobian, residuals, rcond=None)[0]
+    step = boundedLeastSquaresStep(jacobian, residuals, -step_max, step_max, damping=1e-9)
+    assert np.allclose(step, exact, rtol=1e-6)
+
+    # Limit the first parameter, for which the best value of the other one is different
+    step_max[0] = 0.3*np.abs(exact[0])
+    step = boundedLeastSquaresStep(jacobian, residuals, -step_max, step_max, damping=1e-9)
+    assert np.isclose(np.abs(step[0]), step_max[0], rtol=1e-12)
+    grid = np.linspace(-1.0, 1.0, 20001)
+    sums = np.sum((residuals[:, None] + jacobian[:, :1]*step[0] + jacobian[:, 1:]*grid)**2, axis=0)
+    assert np.isclose(step[1], grid[np.argmin(sums)], atol=1e-4)
+    assert np.abs(step[1] - exact[1]) > 1e-3
+
+    # A parameter which cannot be moved, or which does not change the residuals, stays where it is
+    step_max[0] = 0.0
+    step = boundedLeastSquaresStep(jacobian, residuals, -step_max, step_max, damping=1e-9)
+    assert step[0] == 0.0
+    assert np.isclose(step[1], -np.dot(jacobian[:, 1], residuals)/np.sum(jacobian[:, 1]**2), rtol=1e-6)
+
+    jacobian[:, 1] = 0.0
+    assert np.array_equal(boundedLeastSquaresStep(jacobian, residuals, -step_max, step_max), [0.0, 0.0])
+    step_max[0] = 10.0
+    step = boundedLeastSquaresStep(jacobian, residuals, -step_max, step_max)
+    assert (step[0] != 0) and np.isclose(step[1], 0.0, atol=1e-12)
+
+
+
 if __name__ == "__main__":
 
     # Run all tests
     test_list = [testMedianStddev, testWeightedMedian, testCircPercentileOfAnglesFrom0To360, \
         testCircPercentileOfAnglesFromMinus180To180, testClosestPointsOfManyLinesAreThoseOfEachLine, \
         testGraphConnectivity, testIntegratedAutocorrTime, testHermiteInterpolationOfACubicIsExact, \
-        testPercentileSigmaOfAGaussian, testBoundaryDistanceOfTheRuns, testCircularIntervalIsOneArc]
+        testPercentileSigmaOfAGaussian, testBoundaryDistanceOfTheRuns, testCircularIntervalIsOneArc, \
+        testJackknifeIntervalOfTheMeanIsTheStudentInterval, testBoundedLeastSquaresStep]
 
     for test in test_list:
         test()

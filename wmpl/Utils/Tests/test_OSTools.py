@@ -13,6 +13,7 @@ import ntpath
 import os
 import posixpath
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -23,8 +24,8 @@ import pytest
 from wmpl.Utils.OSTools import dirChangeStamp, lockFile, unlockFile, lockFileProcess, unlockFileProcess, \
     storedPath, localPath, safeCopyOrMove, writeTextAtomic, fileNameTime, ProgressPrinter, cleanOldFiles, \
     gzipFile, gzipNamer, gzipRotator, isDirChecked, isFileChecked, jsonValues, keepSigintHandler, \
-    exitWorkerOnSignal, reportVersion, temporaryPath, urlPath, writeFileAtomic, replaceDir, LogStream, \
-    initRotatingLog, stopProcess, restoreReplacedDirs, renameNoReplace
+    exitWorkerOnSignal, exitProcess, reportVersion, temporaryPath, urlPath, writeFileAtomic, replaceDir, \
+    LogStream, initRotatingLog, stopProcess, restoreReplacedDirs, renameNoReplace, startIndependentProcess
 
 
 
@@ -647,6 +648,49 @@ def testStopProcessStopsTheProcess():
 
 
 
+def testIndependentProcessGoesOnAfterItsParent(tmp_path):
+    """ A process goes on when the program which started it has ended, and its output is added to a file. """
+
+    output_path = str(tmp_path/"output.txt")
+    writeTextAtomic(output_path, "earlier\n")
+
+    # Write the last line after the program has ended
+    child_code = "import os, time; print(os.environ['TEXT'], flush=True); time.sleep(2.0); print('end')"
+    code = "import sys; from wmpl.Utils.OSTools import startIndependentProcess; " \
+        "startIndependentProcess([sys.executable, '-c', {!r}], {!r}, env={{'TEXT': 'beginning'}})".format( \
+        child_code, output_path)
+    subprocess.run([sys.executable, '-W', 'ignore', '-c', code], check=True, timeout=60.0)
+
+    with open(output_path) as f:
+        assert "end" not in f.read()
+
+    # Wait for the last line
+    time_start = time.time()
+    while time.time() - time_start < 20.0:
+        with open(output_path) as f:
+            lines = f.read().split()
+        if lines[-1] == "end":
+            break
+        time.sleep(0.1)
+
+    assert lines == ["earlier", "beginning", "end"]
+
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason="Windows has no process groups with sessions")
+def testIndependentProcessHasItsOwnSession(tmp_path):
+    """ A process is not in the group of the program which started it, so it does not receive its CTRL-C. """
+
+    proc = startIndependentProcess([sys.executable, '-c', "import time; time.sleep(60)"], \
+        str(tmp_path/"output.txt"))
+
+    assert os.getsid(proc.pid) == proc.pid != os.getsid(0)
+
+    proc.kill()
+    proc.wait(timeout=10.0)
+
+
+
 @pytest.mark.skipif(sys.platform == 'win32', reason="SIGINT cannot be sent to the own process on Windows")
 def testKeepSigintHandlerRestoresTheHandlerReplacedByACLibrary():
     """ A C library which ignores SIGINT inside the block does not stop CTRL-C from raising
@@ -769,3 +813,65 @@ def testExitWorkerOnSignalEndsTheWorkerOnly(tmp_path):
 
     assert proc.exitcode == -signal.SIGTERM
     assert not os.path.isfile(marker_path)
+
+
+
+def _runUntilStopped(state):
+    """ Run until CTRL-C, which is handled as in the correlator.
+
+    Arguments:
+        state: [str] What the process does when it is stopped: 'pool' if some workers of a pool are waiting,
+            or 'fork' if the workers are started.
+    """
+
+    main_pid = os.getpid()
+
+    def handler(sig, frame):
+        exitWorkerOnSignal(sig, main_pid)
+        signal.signal(sig, signal.SIG_IGN)
+        exitProcess()
+
+    signal.signal(signal.SIGINT, handler)
+
+    # Send the signal as soon as the first worker is started
+    if state == 'fork':
+        print('started', flush=True)
+        os.register_at_fork(after_in_parent=lambda: os.kill(main_pid, signal.SIGINT))
+
+    # Keep only one of the workers busy
+    with multiprocessing.get_context('fork').Pool(4) as pool:
+        pool.map(abs, range(4))
+        print('started', flush=True)
+        pool.map(time.sleep, [60])
+
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason="Worker processes are not forked on Windows")
+@pytest.mark.parametrize('state', ['pool', 'fork'])
+def testExitProcess(state):
+    """ A process and all its workers exit after CTRL-C, which a terminal sends to all of them. """
+
+    command = "from wmpl.Utils.Tests.test_OSTools import _runUntilStopped; _runUntilStopped('{:s}')"
+    proc = subprocess.Popen([sys.executable, '-c', command.format(state)], stdout=subprocess.PIPE, \
+        start_new_session=True, universal_newlines=True)
+
+    try:
+        while proc.stdout.readline().strip() != 'started':
+            assert proc.poll() is None
+
+        # Stop the process while the pool computes
+        if state == 'pool':
+            time.sleep(0.5)
+            os.killpg(proc.pid, signal.SIGINT)
+        assert proc.wait(timeout=20) == 0
+
+        # The output is closed when the last worker exits
+        assert proc.stdout.read() == ""
+
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
+        proc.stdout.close()

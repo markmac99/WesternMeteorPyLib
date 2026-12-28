@@ -978,6 +978,34 @@ def weightedMedian(x, weights):
 
 
 
+def weightedQuantiles(x, weights, quantiles):
+    """ Compute quantiles of weighted values. They are interpolated linearly, so that equal weights give the
+        same values as the 'hazen' method of numpy.quantile.
+
+    Arguments:
+        x: [ndarray] Values.
+        weights: [ndarray] Non-negative weights of the values, at least one of which is above zero.
+        quantiles: [ndarray] The quantiles, from 0 to 1.
+
+    Return:
+        [ndarray] Values of the quantiles.
+    """
+
+    x = np.asarray(x, dtype=np.float64)
+    weights = np.asarray(weights, dtype=np.float64)
+
+    # Values without a weight would change the interpolation
+    x, weights = x[weights > 0], weights[weights > 0]
+
+    # Put every value in the middle of its weight
+    sort_ind = np.argsort(x)
+    weights = weights[sort_ind]
+    positions = (np.cumsum(weights) - 0.5*weights)/np.sum(weights)
+
+    return np.interp(quantiles, positions, x[sort_ind])
+
+
+
 def integratedAutocorrTime(data, max_lag=None):
     """ Compute the integrated autocorrelation time of a series, 1 plus twice the sum of its
         autocorrelations at the lags 1, 2, ... up to the first one which is not positive. It is about 1 for
@@ -1015,6 +1043,36 @@ def integratedAutocorrTime(data, max_lag=None):
         tau += 2*rho
 
     return tau
+
+
+
+def jackknifeInterval(estimate, estimates_without, ci=95.0):
+    """ Jackknife interval of an estimate from its values with every sample left out in turn, the estimate
+        +/- t*sigma, with sigma = sqrt((n - 1)/n*sum((x_i - x_mean)**2)) the jackknife standard error of the n
+        values x_i and t the quantile of Student's t distribution with n - 1 degrees of freedom. For the mean
+        of a sample it is the Student's t interval of the mean.
+
+    Arguments:
+        estimate: [float] Estimate from all samples.
+        estimates_without: [ndarray] Estimate without every sample in turn.
+
+    Keyword arguments:
+        ci: [float] Confidence level of the interval (percent). 95 by default.
+
+    Return:
+        (lower, upper): [tuple of floats] Limits of the interval, NaN with fewer than two values.
+    """
+
+    estimates_without = np.asarray(estimates_without, dtype=np.float64)
+    n = len(estimates_without)
+
+    if n < 2:
+        return np.nan, np.nan
+
+    sigma = np.sqrt((n - 1)/n*np.sum((estimates_without - np.mean(estimates_without))**2))
+    half_width = scipy.stats.t.ppf(0.5 + ci/200.0, n - 1)*sigma
+
+    return estimate - half_width, estimate + half_width
 
 
 
@@ -1495,6 +1553,72 @@ def hermiteInterpolate(grid_t, grid_pos, grid_vel, times):
     velocities = (d00*p0 + d10*m0 + d01*p1 + d11*m1)/h
 
     return positions, velocities
+
+
+
+def scaleByNoise(values, noise, noise_rel):
+    """ Convert the values to a scale on which their noise is 1 everywhere, if it has a constant part and a
+        part which is relative to the value.
+
+    The scale is linear for the values below the constant noise, and logarithmic for the high ones. There, a
+    model which is too high by some factor is as many sigmas away as one which is too low by the same factor.
+
+    Arguments:
+        values: [float or ndarray] Values.
+        noise: [float] Constant noise, in the units of the values.
+        noise_rel: [float] Noise relative to the value, 0 if there is only the constant noise.
+
+    Return:
+        [float or ndarray] Scaled values.
+    """
+
+    if noise_rel == 0:
+        return values/noise
+
+    return np.arcsinh(noise_rel*values/noise)/noise_rel
+
+
+
+def boundedLeastSquaresStep(jacobian, residuals, step_min, step_max, damping=1e-3):
+    """ Compute the step of the parameters which minimizes the sum of the squared residuals inside of a box,
+        if the residuals change linearly with the parameters (Gauss-Newton step).
+
+    Arguments:
+        jacobian: [ndarray] Derivatives of the residuals (rows) by the parameters (columns).
+        residuals: [ndarray] Residuals at the present parameters.
+        step_min: [ndarray] Lowest step of every parameter.
+        step_max: [ndarray] Highest step of every parameter. A parameter with the same lowest and highest step
+            is not changed.
+
+    Keyword arguments:
+        damping: [float] Damping of the step (Levenberg-Marquardt), relative to the largest norm of the
+            columns of the Jacobian. 1e-3 by default. It keeps the parameters which do not change the
+            residuals at their values.
+
+    Return:
+        [ndarray] Step of every parameter.
+    """
+
+    step = np.array(step_min, dtype=float)
+    norms = np.linalg.norm(jacobian, axis=0)
+
+    # Skip the parameters which cannot be changed
+    free = step_max > step_min
+    if (not np.any(free)) or (np.max(norms) == 0):
+        return np.clip(np.zeros(len(step)), step_min, step_max)
+
+    # Move the steps which are fixed at a value which is not zero to the residuals
+    residuals = residuals + np.dot(jacobian[:, ~free], step[~free])
+
+    # Add one residual per parameter for the damping
+    n_free = np.count_nonzero(free)
+    matrix = np.vstack([jacobian[:, free], damping*np.max(norms)*np.eye(n_free)])
+    solution = scipy.optimize.lsq_linear(matrix, -np.append(residuals, np.zeros(n_free)), \
+        bounds=(step_min[free], step_max[free]), method='bvls')
+
+    step[free] = np.clip(solution.x, step_min[free], step_max[free])
+
+    return step
 
 
 

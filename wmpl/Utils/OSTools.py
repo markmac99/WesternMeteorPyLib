@@ -9,6 +9,7 @@ import gzip
 import html
 import logging
 import logging.handlers
+import multiprocessing
 import os
 import pathlib
 import signal
@@ -714,6 +715,23 @@ def exitWorkerOnSignal(sig, main_pid):
 
 
 
+def exitProcess():
+    """ Exit at once from a signal handler, together with all worker processes. sys.exit() only raises an
+        exception there, which is lost if the signal comes while a process is started, and a pool whose
+        workers were stopped by the same signal can wait for them forever.
+    """
+
+    for worker in multiprocessing.active_children():
+        worker.terminate()
+
+    # Write what is still in the buffers, as the normal clean-up at the exit does not run
+    logging.shutdown()
+    sys.stdout.flush()
+
+    os._exit(0)
+
+
+
 def dirChangeStamp(dir_path):
     """ Get a stamp of a directory which changes whenever an entry is added to or removed from it. Copying
         tools such as rsync and cp set the modification time of a directory back to the time of the source,
@@ -993,6 +1011,32 @@ def stopProcess(proc, timeout=30.0):
     if proc.is_alive():
         proc.kill()
         proc.join()
+
+
+
+def startIndependentProcess(args, output_path, env=None):
+    """ Start a process which goes on when this program or its terminal is closed, and which does not receive
+        CTRL-C from them.
+
+    Arguments:
+        args: [list of str] Program and its arguments.
+        output_path: [str] Path to the file to which everything printed by the process is added.
+
+    Keyword arguments:
+        env: [dict] Environment variables which are different in the process. None by default.
+
+    Return:
+        [Popen object] The process.
+    """
+
+    # Start a new group of processes, on Windows with a hidden console which is shared with the workers
+    options = {'start_new_session': True}
+    if sys.platform == 'win32':
+        options = {'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
+
+    with open(output_path, 'a') as f:
+        return subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT, \
+            env=dict(os.environ, **(env or {})), **options)
 
 
 
