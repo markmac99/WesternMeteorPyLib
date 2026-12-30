@@ -23,6 +23,7 @@
   - [Starting from a Manual Fit](#starting-from-a-manual-fit)
   - [The Wake](#the-wake)
   - [Relative Noise of the Light Curve](#relative-noise-of-the-light-curve)
+  - [Drag Coefficient](#drag-coefficient)
   - [Recovered Mass and Calibration Error](#recovered-mass-and-calibration-error)
   - [Advanced Configuration](#advanced-configuration)
 - [Output Description](#output-description)
@@ -270,7 +271,7 @@ remember if you put both PATH_TO_INPUT_FOLDER_1 and PATH_TO_INPUT_FOLDER_2 in th
 | `--fit_problem` | The input is a `_fit_problem.json` file saved by the MetSim GUI, see [Runs Started in the MetSim GUI](#runs-started-in-the-metsim-gui). |
 | `--usg` | The input is a USG/CNEOS input file of the MetSim GUI, and only its light curve is fitted, see [USG/CNEOS Fireballs](#usgcneos-fireballs). |
 | `--pick_pos` | Position of the picks in the frames (0 to 1), as the meteor moves during the exposure. The heights of the light curve are moved to the end of the frames. <br>• `0`: Leading edge (default).<br>• `0.5`: Centroid (recommended for fireballs).<br>• `1`: Trailing edge. |
-| `--cores` | Specify the number of CPU cores to use. Default uses all available cores. |
+| `--cores` | Specify the number of CPU cores to use. Default uses all available cores. Every process uses one thread, so a run does not use more cores than given here. |
 | `--fit_data` | Data to fit: `lum` (light curve), `lag`, `wake` (needs `--wake`), or several of them separated by commas, e.g. `lum,lag`. All the available data by default, so the light curve and the lag, and the wake with `--wake`. The noise of the data which is not fitted is not sampled. An existing run is always resumed and plotted with the data it was started with. |
 | `--notimeoffset` | Fixes the simulation to the time of the first lag point. By default the time at which it passes the height of that point is fitted for every simulation. |
 | `--sampler` | Sampler: `nautilus` (the default) or `dynesty`, see [Choosing the Sampler](#choosing-the-sampler). An existing run is resumed with its own sampler. |
@@ -380,7 +381,7 @@ Every sample of the parameters is run with the [MetSim ablation model](../Docs/M
 * **Light curve:** the simulated luminosity (W) is compared with the observed one at the same heights. If the exposure of the camera is longer than the time step of the simulation, the luminosity is averaged over the exposure, and a step at the edge of a frame counts with the part of it which is in the frame.
 * **Lag:** the length along the path of the leading fragment is compared with the observed one at the same times (m). The observed and the simulated lag use the same speed.
 
-Points which are ignored in the trajectory solution are not used for either part, and the MetSim GUI does not show them either. Points of the light curve fainter than magnitude +8 are not used. The number of ignored points of the light curve is printed at the start. An event is skipped with a message if all points of the stations used for the lag are ignored; other stations can then be chosen with a camera file.
+Points which are ignored in the trajectory solution are not used for the lag, but their magnitudes stay in the light curve, as in the MetSim GUI: only their positions are not reliable, so they are placed at the height at which the meteor was at their times. A station with all points ignored is not used for either part. Points of the light curve fainter than magnitude +8 are not used. The number of points of the light curve of ignored stations is printed at the start. An event is skipped with a message if all points of the stations used for the lag are ignored; other stations can then be chosen with a camera file.
 
 The light curves of USG/CNEOS fireballs are compared in time instead of in height, see [USG/CNEOS Fireballs](#usgcneos-fireballs).
 
@@ -580,7 +581,7 @@ Measure the wake in mirfit, which saves one `wid_<site>_<frame>.txt` file for ev
 ```bash
 python -m wmpl.Dynesty.DynestyMetSim "PATH_TO_PICKLE_FILE" --output_dir "PATH_TO_OUTPUT_FOLDER" --metsim_json "PATH_TO_JSON_FILE" --wake "PATH_TO_WAKE_FOLDER"
 ```
-The files of the sites in the pickle file are used. If there are separate pickle files for the EMCCD and the CAMO cameras, the wake is taken from the one with the sites of the wake files. `--wake` only works for one event per run, and the same folder is needed to resume or plot a run which fits the wake. To fit only some of the data, use `--fit_data` together with `--wake`, e.g. `--fit_data lag,wake`. Without `--wake`, the wake is not used.
+The files of the sites in the pickle file are used. The file `wid_01_<frame>.txt` belongs to the station `1`, as in the trajectories of mirfit, or to `01T`, also with an ending such as `01T'-Mirfit`, if the trajectory has other cameras too. If there are separate pickle files for the EMCCD and the CAMO cameras, the wake is taken from the one with the sites of the wake files. `--wake` only works for one event per run, and the same folder is needed to resume or plot a run which fits the wake. To fit only some of the data, use `--fit_data` together with `--wake`, e.g. `--fit_data lag,wake`. Without `--wake`, the wake is not used.
 
 ![Fit of a simulated CAMO meteor with the wake](../Docs/figures/Dynesty_wake.png)
 
@@ -611,6 +612,15 @@ With the wake, the simulation releases fractions of a grain in every time step i
 
 The simulations with the wake have a time step of at most 5 ms, which is short enough also for fast meteors: the log likelihood of the wake of an Orionid changed by less than 3 per frame with a 10 times shorter step. Correcting the samples of a fit of a real CAMO meteor with 10 wakes to a step of 1.25 ms moved the medians of all parameters by less than 10% of their 95% ranges. They take longer than the simulations without the wake, about 0.5 s for a typical CAMO meteor and several seconds for a slow one with large grains. A sample which takes longer than 60 s with the wake, or 20 s without it, is rejected. So do not make the time step much shorter for slow meteors, and do not use more `--cores` than there are free ones, as the simulations on a busy computer take longer.
 
+Every process of a run uses one thread for the numerical libraries. In versions from before December 30, 2026 every process used as many threads as there are cores, and fits with the wake were then many times slower, as the likelihood of the wake solves many small systems of equations:
+
+| Processes on as many cores | One thread each | As many threads as cores each |
+|---|---|---|
+| 8 | 13 to 16 simulations/s | 1.1 simulations/s |
+| 24 | 37 simulations/s | 0.5 simulations/s |
+
+With such a version, set the number of threads before the run, e.g. `export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1` on Linux. A run which was started without it can be resumed with it. Fits without the wake are not affected much.
+
 ### Relative Noise of the Light Curve
 A light curve which spans many magnitudes should be fitted with a noise relative to the luminosity besides the constant one. The constant noise `noise_lum` (W) is then the noise of the faint points, and `noise_lum_rel` the noise of the bright ones, e.g. 0.1 for 10%, or about 0.1 mag. The difference to the simulation is computed in watts for the faint points and in magnitudes for the bright ones, [as for the USG/CNEOS fireballs](#usgcneos-fireballs), so every part of the light curve counts.
 
@@ -624,6 +634,13 @@ noise_lum, lum_min/10, lum_max, log   # Constant noise [W]
 noise_lum_rel, 0.001, 1, log          # Relative noise
 ```
 The gray band in the residuals of the luminosity shows both parts together. A `noise_lum_rel` above about 0.3 means that the simulation does not follow the light curve.
+
+### Drag Coefficient
+Fireballs should be fitted with a product of the drag coefficient and the shape factor of 0.78, and faint meteors with the default of 1.21. The [MetSim guide](../Docs/MetSim.md#the-drag-coefficient-078-for-fireballs-121-for-faint-meteors) explains why and which value to use for sizes in between. With `--metsim_json`, both values are taken from the manual fit. With a prior file, add these lines for a fireball:
+```text
+gamma, 1.0, fix                       # Drag coefficient
+shape_factor, 0.78, fix               # Shape factor
+```
 
 ### Recovered Mass and Calibration Error
 The deceleration only gives the drag relative to the mass: with the same lag, the mass goes as the drag coefficient `gamma` to the power of three. The mass itself comes from the light curve. An error in the calibration of the magnitudes therefore changes the mass and the drag coefficient together, and the fit does not show it. If a meteorite was recovered, its mass can separate them.

@@ -6,6 +6,8 @@ from __future__ import print_function, division, absolute_import
 
 import numpy as np
 
+from wmpl.Utils.Physics import lightCurveHeights
+
 
 # Magnitude in the trajectory file from which on the points are not shown, as they are mostly noise
 FAINTEST_MAGNITUDE = 8.0
@@ -57,7 +59,8 @@ class VisiblePoints(object):
 
 def visibleLightCurves(traj, ecsv_obs=None, met_obs=None, lc_data=None):
     """ Take the points of the light curve which the GUI shows. The magnitudes in the trajectory file are not
-        shown if there is a separate light curve file, if they were ignored, or if they are too faint.
+        shown if there is a separate light curve file, if their station was ignored, or if they are too faint.
+        Those of the other points which were ignored in the trajectory are shown, as in its own light curve.
 
     Arguments:
         traj: [Trajectory object] Trajectory solution.
@@ -76,15 +79,15 @@ def visibleLightCurves(traj, ecsv_obs=None, met_obs=None, lc_data=None):
     if lc_data is None:
         for i, obs in enumerate(traj.observations):
 
-            if obs.absolute_magnitudes is None:
+            # Skip the stations without magnitudes and the ones ignored in the trajectory
+            if (obs.absolute_magnitudes is None) or np.all(obs.ignore_list):
                 continue
 
             # Only skip the faint magnitudes here, as the invalid ones are skipped for all files below
-            shown = (obs.ignore_list == 0) & (np.nan_to_num(obs.absolute_magnitudes, nan=np.inf) \
-                < FAINTEST_MAGNITUDE)
+            shown = np.nan_to_num(obs.absolute_magnitudes, nan=np.inf) < FAINTEST_MAGNITUDE
 
             light_curves.append(VisiblePoints(obs.station_id, 'trajectory', obs.time_data[shown], \
-                obs.model_ht[shown], abs_mag_data=obs.absolute_magnitudes[shown], number=i))
+                lightCurveHeights(obs)[shown], abs_mag_data=obs.absolute_magnitudes[shown], number=i))
 
 
     # Add the stations of the additional files
@@ -117,7 +120,8 @@ def visibleLightCurves(traj, ecsv_obs=None, met_obs=None, lc_data=None):
 
 def visibleLengths(traj, ecsv_obs=None, met_obs=None):
     """ Take the points with lengths which the GUI shows in the lag plot. The lengths of a .met file are only
-        shown if they were measured with mirfit.
+        shown if they were measured with mirfit, and those of an ECSV file if they are to be used in the
+        trajectory.
 
     Arguments:
         traj: [Trajectory object] Trajectory solution.
@@ -155,9 +159,15 @@ def visibleLengths(traj, ecsv_obs=None, met_obs=None):
             continue
 
         for site in container.sites:
-            lengths.append(VisiblePoints(site, source, container.time_data[site], \
-                container.height_data[site], len_data=container.state_vect_dist_data[site], \
-                lag_data=container.lag_data[site]))
+
+            # Leave out the points which only give their magnitudes
+            shown = np.ones(len(container.time_data[site]), dtype=bool)
+            if source == 'ECSV':
+                shown = container.used_data[site]
+
+            lengths.append(VisiblePoints(site, source, container.time_data[site][shown], \
+                container.height_data[site][shown], len_data=container.state_vect_dist_data[site][shown], \
+                lag_data=container.lag_data[site][shown]))
 
 
     return [points for points in lengths if len(points.time_data)]

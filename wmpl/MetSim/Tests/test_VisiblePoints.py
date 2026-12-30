@@ -70,13 +70,14 @@ def makeContainer(site="B", n_points=3, **kwargs):
 
     return SimpleNamespace(sites=[site], time_data={site: time_data}, \
         height_data={site: 90000 - 10000*time_data}, abs_mag_data={site: np.full(n_points, 9.0)}, \
-        state_vect_dist_data={site: 15000*time_data}, lag_data={site: 0*time_data}, **kwargs)
+        state_vect_dist_data={site: 15000*time_data}, lag_data={site: 0*time_data}, \
+        used_data={site: np.ones(n_points, dtype=bool)}, **kwargs)
 
 
 
 def testOnlyShownMagnitudesAreTaken():
-    """ Ignored, faint and invalid magnitudes of the trajectory are left out, while their lengths stay, and
-        the other files have no limit of the magnitude.
+    """ Faint and invalid magnitudes of the trajectory are left out, while their lengths stay, an ignored
+        point only gives its magnitude, and the other files have no limit of the magnitude.
     """
 
     traj = SimpleNamespace(observations=[makeObservations()])
@@ -85,10 +86,27 @@ def testOnlyShownMagnitudesAreTaken():
     lengths = visibleLengths(traj, ecsv_obs=makeContainer())
 
     assert [points.key() for points in light_curves] == [('trajectory', "A", 0), ('ECSV', "B", 0)]
-    assert list(light_curves[0].abs_mag_data) == [1.0, 0.0]
+    assert list(light_curves[0].abs_mag_data) == [1.0, 0.0, -1.0]
     assert len(light_curves[1].abs_mag_data) == 3
 
     assert [len(points.len_data) for points in lengths] == [5, 3]
+
+
+
+def testUnusedECSVPointsOnlyGiveTheirMagnitudes():
+    """ The points of an ECSV file which are not used in the trajectory are in the light curve, but not in the
+        lengths.
+    """
+
+    traj = SimpleNamespace(observations=[makeObservations()])
+    ecsv_obs = makeContainer()
+    ecsv_obs.used_data["B"][1] = False
+
+    lengths = visibleLengths(traj, ecsv_obs=ecsv_obs)[1]
+
+    assert len(visibleLightCurves(traj, ecsv_obs=ecsv_obs)[1].abs_mag_data) == 3
+    assert np.allclose(lengths.time_data, [0.0, 0.2])
+    assert np.allclose(lengths.len_data, [0.0, 3000.0])
 
 
 
@@ -106,6 +124,24 @@ def testLightCurveFileReplacesTheMagnitudes():
 
     # The rows are sorted from the top
     assert np.all(np.diff(rows[:, 0]) <= 0)
+
+
+
+def testIgnoredPointsAreShownAtTheHeightsOfTheirTimes():
+    """ The magnitude of a point which was ignored in the trajectory is shown at the height at which the
+        meteor was at its time, and a station which was ignored as a whole is not shown.
+    """
+
+    obs = makeObservations(magnitudes=(1.0, -5.0, 0.0), ignore_list=(0, 1, 0))
+    heights = np.array(obs.model_ht)
+    obs.model_ht[1] += 3000.0
+    rejected = makeObservations("rejected", ignore_list=6*(1,))
+
+    light_curves = visibleLightCurves(SimpleNamespace(observations=[obs, rejected]))
+
+    assert [points.station_id for points in light_curves] == ["A"]
+    assert list(light_curves[0].abs_mag_data) == [1.0, -5.0, 0.0]
+    assert np.allclose(light_curves[0].height_data, heights)
 
 
 
@@ -150,9 +186,11 @@ def testLagOfAnECSVFileDoesNotDependOnItsReferenceTime(t_late):
     ra_data, dec_data = altAz2RADec_vect(obs.azim_data, obs.elev_data, obs.JD_data, obs.lat, obs.lon)
     meteor = SimpleNamespace(station_id=obs.station_id, time_data=obs.time_data - t_late, ra_data=ra_data, \
         dec_data=dec_data, mag_data=np.zeros(len(ra_data)), latitude=obs.lat, longitude=obs.lon, \
-        height=obs.ele)
+        height=obs.ele, ignore_list=np.arange(len(ra_data)) == 3)
 
     ecsv_obs = ECSVObservations((traj.jdt_ref + t_late/86400, [meteor]), traj)
+
+    assert list(np.flatnonzero(~ecsv_obs.used_data[obs.station_id])) == [3]
 
     assert np.allclose(ecsv_obs.time_data[obs.station_id], obs.time_data, atol=1e-4)
     assert np.allclose(ecsv_obs.state_vect_dist_data[obs.station_id], obs.state_vect_dist, atol=5)
