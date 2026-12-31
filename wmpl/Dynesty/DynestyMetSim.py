@@ -39,8 +39,8 @@ from wmpl.Dynesty.Observations import meteorAbsMagnitudeToApparent, _prep_unique
 from wmpl.Dynesty.Priors import FIT_DATA_NOISE, DEFAULT_FIT_DATA, FINAL_MASS_PARAMETERS, \
     loadPriorsAndGenerateBounds, addWakeNoise, appendExtraPriorsToBounds, boundsMinMaxFlags, \
     findStrongestFlare, parseFitData, readSimParams, removeUnusedNoise, priorDynesty
-from wmpl.Dynesty.Likelihood import TimeoutException, timeout_handler, integrateLuminosity, \
-    constructConstants, runSimulationDynesty, addFragToConst, leadingFragmentDescent, \
+from wmpl.Dynesty.Likelihood import integrateLuminosity, constructConstants, runSimulationDynesty, \
+    addFragToConst, leadingFragmentDescent, \
     simulatedLengthsDynesty, splitFragmentationName, resolveTiedValues, isPhysicalValue, \
     isPhysicalSample, checkFixedValues, \
     logLikelihoodLum, logLikelihoodLag, logLikelihoodFinalMass, logLikelihoodDynesty, FINAL_MASS_ERROR
@@ -52,7 +52,8 @@ from wmpl.Dynesty.Cameras import CameraFileError, readCameraFile, findCameraFile
 from wmpl.Dynesty.Nautilus import NAUTILUS_FOUND, NAUTILUS_MISSING, NAUTILUS_SUFFIX, N_EFFECTIVE, \
     RunStopped, nautilusFilePath, isNautilusFile, priorsRecordPath, describePriors, checkPriorsOfTheRun, \
     runNautilus, restoreNautilusResults
-from wmpl.Dynesty.Wake import WAKE_MAX_DT, WAKE_N_PROFILES, WakeError, WakeProfile
+from wmpl.Dynesty.Wake import WAKE_MAX_DT, WAKE_N_PROFILES, WakeError, WakeProfile, copyWakeFiles, \
+    findWakeFolder
 from wmpl.Dynesty.Results import PROBLEM_SUFFIX, RestoredDynestyResults, restoreBackupDynesty
 from wmpl.Dynesty.Plots import ABLATION_END_VELOCITY, FINAL_MASS_REPORTED_MIN, plotJSONDataVsObs, \
     plotSimVsObsResiduals, _init_worker, \
@@ -169,7 +170,8 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
         usg_input: [bool] The input is a USG/CNEOS input file of the MetSim GUI, of which only the light curve
             is fitted. False by default.
         wake_dir: [str] Path to the folder with the wake profiles measured with mirfit, which are fitted too.
-            The input can then only have one event. Empty string by default.
+            The input can then only have one event. Empty string by default, which looks for the wake of every
+            event in the folder of its pickle file and in the subfolders.
         n_wakes: [int] Number of fitted wake profiles, 0 for all. WAKE_N_PROFILES by default.
 
     Return:
@@ -430,10 +432,12 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
                 try:
                     dynestyMainRun(dynesty_file, obs_data, bounds, flags_dict, fixed_values, cml_args.cores, output_folder=out_folder, base_name=base_name, log_file_path=log_file_path, pool_MPI=pool_MPI, save_backup=save_backup, n_live=n_live)
                 except Exception as e:
-                    # Open the file in append mode and write the error message
+                    # Write the error and where it happened to the log file
                     with open(log_file_path, "a") as log_file:
-                        log_file.write(f"\nError encountered in dynestsy run: {e}\n")
-                    print(f"\nError encountered in dynestsy run: {e}\n")
+                        log_file.write("\nError encountered in dynesty run: {}\n{:s}\n".format(e, \
+                            traceback.format_exc()))
+                    print("\nError encountered in dynesty run: {}\n{:s}\n".format(e, traceback.format_exc()))
+
                     # now try and plot the dynesty file results
                     restored_run = restoreRunResults(dynesty_file, os.path.join(out_folder, \
                         "{:s}_posterior_backup.pkl.gz".format(base_name)), log_file_path, bounds, flags_dict, \
@@ -447,8 +451,10 @@ def setupDirAndRunDynesty(input_dir, output_dir='', prior='', resume=True, use_a
                             plotDynestyResults(dsampler_results, obs_data, flags_dict, fixed_values, out_folder, base_name,log_file_path,cml_args.cores,save_backup=save_backup)
                         except Exception as e:
                             with open(log_file_path, "a") as log_file:
-                                log_file.write(f"\nError encountered plotting the dynestsy results : {e}\n")
-                            print(f"\nError encountered plotting the dynestsy results: {e}\n")
+                                log_file.write("\nError encountered plotting the dynesty results: {}\n{:s}" \
+                                    "\n".format(e, traceback.format_exc()))
+                            print("\nError encountered plotting the dynesty results: {}\n{:s}\n".format(e, \
+                                traceback.format_exc()))
 
                     # take only the name of the log file and the path
                     path_log_file, log_file_name = os.path.split(log_file_path)
@@ -852,7 +858,12 @@ def setupDynestyOutputDir(out_folder, obs_data, bounds, flags_dict, fixed_values
         plotUSGLightCurve(obs_data, output_folder=out_folder, file_name=base_name)
     else:
         plotSimVsObsResiduals(obs_data, output_folder=out_folder, file_name=base_name)
-    
+
+    # Show the measured wake and save its files with the run
+    if getattr(obs_data, 'wake_files', None):
+        plotWake(obs_data, None, out_folder, base_name + '_measured')
+        copyWakeFiles(obs_data.wake_files, out_folder)
+
     dynesty_file_in_output_path = os.path.join(out_folder,os.path.basename(dynesty_file))
     # copy the dynesty file to the output folder if not already there
     if not os.path.exists(dynesty_file_in_output_path) and os.path.isfile(dynesty_file):
@@ -985,7 +996,8 @@ class autoSetupDynestyFiles:
                 folder of the observations.
             lc_file: [str] Path to a CSV file with the light curve. Empty string by default.
             usg_input: [bool] The input is a USG/CNEOS input file of the MetSim GUI. False by default.
-            wake_dir: [str] Path to the folder with the measured wake profiles. Empty string by default.
+            wake_dir: [str] Path to the folder with the measured wake profiles. Empty string by default, which
+                looks for them in the folder of the observations and in its subfolders.
             n_wakes: [int] Number of fitted wake profiles, 0 for all. WAKE_N_PROFILES by default.
 
         """
@@ -1269,6 +1281,19 @@ class autoSetupDynestyFiles:
             observation_instance = ObservationData(input_file, self.use_all_cameras, lag_noise_prior, 
                 lum_noise_prior, fps_prior, P_0m_prior, self.pick_position, prior_path, camera_file, \
                 self.lc_file, usg_input=self.usg_input, wake_dir=self.wake_dir, n_wakes=self.n_wakes)
+
+            # Find the wake with the observations if the user did not give its folder
+            wake_dir = ""
+            if (not self.wake_dir) and (not self.usg_input) and input_paths[0].endswith('.pickle'):
+                wake_dir = findWakeFolder(input_paths)
+
+            # Fit the other data if the files which were found cannot be used
+            if wake_dir:
+                try:
+                    observation_instance.loadWake(wake_dir, n_wakes=self.n_wakes)
+                    print("Wake found in:", wake_dir)
+                except WakeError as e:
+                    print("The wake found in {:s} is not used: {}".format(wake_dir, e))
 
         except (CameraFileError, NoLightCurveError, NoLagError, WakeError) as e:
             print("Skipping {}: {}".format(input_file, e))
@@ -1819,7 +1844,7 @@ def dynestyMainRun(dynesty_file, obs_data, bounds, flags_dict, fixed_values, n_c
 
             # Provide logl_args and ptform_args with a single argument
             dsampler = dynesty.DynamicNestedSampler(logLikelihoodDynesty, priorDynesty, ndim,
-                                                    logl_args=(obs_data, flags_dict, fixed_values, 20),
+                                                    logl_args=(obs_data, flags_dict, fixed_values),
                                                     ptform_args=(bounds, flags_dict),
                                                     sample='rslice', # nlive=1000,
                                                     pool = pool_MPI)
@@ -1844,7 +1869,7 @@ def dynestyMainRun(dynesty_file, obs_data, bounds, flags_dict, fixed_values, n_c
             print("Starting new run:")
             # Start new run
             with dynesty.pool.Pool(n_core, logLikelihoodDynesty, priorDynesty,
-                                logl_args=(obs_data, flags_dict, fixed_values, 20),
+                                logl_args=(obs_data, flags_dict, fixed_values),
                                 ptform_args=(bounds, flags_dict)) as pool:
                 ### NEW RUN
                 dsampler = dynesty.DynamicNestedSampler(pool.loglike, 
@@ -1858,7 +1883,7 @@ def dynestyMainRun(dynesty_file, obs_data, bounds, flags_dict, fixed_values, n_c
             print('Warning: make sure the number of parameters and the bounds are the same as the previous run!')
             # Resume previous run
             with dynesty.pool.Pool(n_core, logLikelihoodDynesty, priorDynesty,
-                                logl_args=(obs_data, flags_dict, fixed_values, 20),
+                                logl_args=(obs_data, flags_dict, fixed_values),
                                 ptform_args=(bounds, flags_dict)) as pool:
                 ### RESUME:
                 dsampler = dynesty.DynamicNestedSampler.restore(dynesty_file,
@@ -1965,7 +1990,8 @@ if __name__ == "__main__":
 
     arg_parser.add_argument('--wake', metavar='WAKE_DIR', type=str, default="",
         help="Path to the folder with the wake profiles measured with mirfit (wid_<site>_<frame>.txt), " \
-        "which are fitted together with the light curve and the lag.")
+        "which are fitted together with the light curve and the lag. If not given, they are taken from the " \
+        "folder of the pickle file or its subfolders. Use --fit_data lum,lag to leave the wake out of the fit.")
 
     arg_parser.add_argument('--n_wakes', metavar='N_WAKES', type=int, default=WAKE_N_PROFILES, \
         help="Number of wake profiles which are fitted, {:d} by default. They are spread over the whole " \

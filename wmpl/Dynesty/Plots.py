@@ -37,7 +37,7 @@ from wmpl.Dynesty.Likelihood import integrateLuminosity, constructConstants, run
     leadingFragmentDescent, simulatedLengthsDynesty, simulatedLuminosityUSG, resolveTiedValues, \
     logLikelihoodDynesty
 from wmpl.Dynesty.Priors import DEFAULT_FIT_DATA
-from wmpl.Dynesty.Wake import WAKE_MAX_DT, bestWakeNoise, matchWakes
+from wmpl.Dynesty.Wake import WAKE_MAX_DT, bestWakeNoise, matchWakes, pointSpread
 from wmpl.Dynesty.Results import PROBLEM_SUFFIX, STATUS_FILE, RestoredDynestyResults
 from wmpl.MetSim.GUI import loadConstants, plotLuminousEfficiency
 from wmpl.MetSim.MetSimErosion import Constants, constantsToInertial
@@ -150,7 +150,7 @@ def plotJSONDataVsObs(obs_data, out_folder, best_noise_lum=0, best_noise_lag=0, 
                 flags_dict_manual["noise_lag"] = ["invgamma"]
             
             # compute log likelihood between obs_data and simulation_manual_MetSim_object
-            manual_logL = logLikelihoodDynesty(guess_manual, obs_data, flags_dict_manual, fixed_values_manual, timeout=20)
+            manual_logL = logLikelihoodDynesty(guess_manual, obs_data, flags_dict_manual, fixed_values_manual)
             # run the simulation with the same parameters and same proecess as in run_simulation
             var_names_manual = list(flags_dict_manual.keys())
             simulation_manual_MetSim_object = runSimulationDynesty(guess_manual, obs_data, var_names_manual, fixed_values_manual)
@@ -1920,7 +1920,8 @@ def plotWake(obs_data, sim_data, output_folder, file_name, max_plots=32):
 
     Arguments:
         obs_data: [object] Observations with the wake profiles and the relative error of the wake.
-        sim_data: [SimulationResults object] Simulation with the wakes of all profiles.
+        sim_data: [SimulationResults object] Simulation with the wakes of all profiles. None to plot the
+            measured profiles without a simulation, with the point spread function of the camera.
         output_folder: [str] Path to the output folder.
         file_name: [str] Beginning of the name of the plot.
 
@@ -1931,15 +1932,18 @@ def plotWake(obs_data, sim_data, output_folder, file_name, max_plots=32):
 
     # Take the fitted profiles and fill the plot up with the others
     profiles = obs_data.wake_profiles
-    matched = matchWakes(profiles, sim_data)
+    fits_wake = 'wake' in getattr(obs_data, 'fit_data', ('wake', ))
+    is_fitted = [profile.fitted and fits_wake for profile in profiles]
+    matched = matchWakes(profiles, sim_data) if sim_data is not None else None
     chosen = []
     for fitted in (True, False):
-        indices = [i for i, profile in enumerate(profiles) if profile.fitted == fitted]
+        indices = [i for i in range(len(profiles)) if is_fitted[i] == fitted]
         n_plots = min(max_plots - len(chosen), len(indices))
         chosen += [indices[i] for i in np.linspace(0, len(indices) - 1, n_plots).astype(int)]
     chosen = sorted(chosen)
 
-    n_columns = min(8, len(chosen))
+    # Use about twice as many columns as rows
+    n_columns = min(int(np.ceil(np.sqrt(2*len(chosen)))), len(chosen))
     n_rows = int(np.ceil(len(chosen)/n_columns))
     fig, axes = plt.subplots(n_rows, n_columns, figsize=(2.8*n_columns, 2.4*n_rows), sharex=True, \
         squeeze=False, constrained_layout=True)
@@ -1947,26 +1951,41 @@ def plotWake(obs_data, sim_data, output_folder, file_name, max_plots=32):
     for ax, index in zip(axes.ravel(), chosen):
 
         profile = profiles[index]
-        sim_length, sim_luminosity = profile.simulatedProfile(matched[index])
-        _, (shift, scale, background) = profile.logLikelihood(sim_length, sim_luminosity, \
-            obs_data.noise_wake, return_fit=True)
-
-        # Take the simulated profile where the camera measured it
-        simulated = np.zeros(len(profile.length))
-        if sim_length is not None:
-            simulated = scale*np.interp(profile.length - shift, sim_length, \
-                sim_luminosity/np.max(sim_luminosity), left=0, right=0)
-
-        # Plot everything relative to the peak of the measured profile, without the background
         peak = np.max(profile.smoothIntensity())
-        error = np.hypot(profile.noise_floor, obs_data.noise_wake*simulated)
+
+        if sim_data is None:
+
+            # Show what the leading fragment would look like without a wake, as bright as the measured peak
+            #   if both are smoothed
+            single = copy.copy(profile)
+            single.intensity = pointSpread(profile.length, *profile.psf)
+            simulated = peak*single.intensity/np.max(single.smoothIntensity())
+            background, error, peak = 0.0, profile.noise_floor, np.max(simulated)
+
+        else:
+
+            sim_length, sim_luminosity = profile.simulatedProfile(matched[index])
+            _, (shift, scale, background) = profile.logLikelihood(sim_length, sim_luminosity, \
+                obs_data.noise_wake, return_fit=True)
+
+            # Take the simulated profile where the camera measured it
+            simulated = np.zeros(len(profile.length))
+            if sim_length is not None:
+                simulated = scale*np.interp(profile.length - shift, sim_length, \
+                    sim_luminosity/np.max(sim_luminosity), left=0, right=0)
+
+            error = np.hypot(profile.noise_floor, obs_data.noise_wake*simulated)
+
+        # Plot everything relative to the peak, without the background
         ax.fill_between(profile.length, (simulated - error)/peak, (simulated + error)/peak, color='0.85', \
             linewidth=0)
         ax.scatter(profile.length, (profile.intensity - background)/peak, s=2, color='k')
-        ax.plot(profile.length, simulated/peak, color='tab:red', linewidth=1)
+        ax.plot(profile.length, simulated/peak, color='tab:blue' if sim_data is None else 'tab:red', \
+            linewidth=1)
 
-        ax.set_title("{:.2f} km, site {:s}{:s}".format(profile.height/1000, profile.site_id, \
-            "" if profile.fitted else ", not fitted"), fontsize=8, color='k' if profile.fitted else '0.5')
+        ax.set_title("{:.2f} km, site {:s}, frame {:d}{:s}".format(profile.height/1000, profile.site_id, \
+            profile.frame_n, "" if is_fitted[index] else ", not fitted"), fontsize=8, \
+            color='k' if is_fitted[index] else '0.5')
         ax.tick_params(labelsize=7)
 
     # Remove the empty plots, and label the axis of the plots above them
@@ -1976,7 +1995,13 @@ def plotWake(obs_data, sim_data, output_folder, file_name, max_plots=32):
 
     fig.supxlabel("Distance from the leading fragment (m)", fontsize=9)
     fig.supylabel("Relative brightness", fontsize=9)
-    fig.suptitle("Wake: measured (black), simulated (red) and the noise (gray)", fontsize=9)
+    title = "Wake: measured (black), simulated (red) and the noise (gray)"
+    if sim_data is None:
+        title = "Wake: measured (black), a leading fragment without a wake (blue) and the noise of the " \
+            "background (gray)"
+    if len(chosen) < len(profiles):
+        title += ", {:d} of {:d} frames".format(len(chosen), len(profiles))
+    fig.suptitle(title, fontsize=9)
 
     if not os.path.exists(output_folder):
         os.makedirs(output_folder)
@@ -2064,6 +2089,40 @@ def plotSimulatedLuminousEfficiency(obs_data, sim_data, output_folder, file_name
 
 
 
+def plotSummarySample(obs_data, values, variables, fixed_values, output_folder, file_name, name, color):
+    """ Simulate the mode, the mean or the median of the parameters, plot it and save it as a MetSim file.
+
+    Arguments:
+        obs_data: [object] Observations.
+        values: [ndarray] Values of the sampled parameters.
+        variables: [list] Names of the sampled parameters.
+        fixed_values: [dict] Values of the fixed parameters.
+        output_folder: [str] Path to the output folder. The files are saved in its folder fit_plots.
+        file_name: [str] Beginning of the names of the files.
+        name: [str] Name of the values, e.g. 'mean'.
+        color: [str] Color of the simulation.
+    """
+
+    plots_folder = os.path.join(output_folder, 'fit_plots')
+    label = name.capitalize()
+
+    simulation_results = runSimulationDynesty(values, obs_data, variables, fixed_values)
+
+    if getattr(obs_data, 'usg_input', False):
+        plotUSGSimulation(obs_data, simulation_results, plots_folder, "{:s}_{:s}".format(file_name, name), \
+            color_sim=color, label_sim=label)
+
+    else:
+        plotSimVsObsResiduals(obs_data, simulation_results, plots_folder, \
+            "{:s}_{:s}".format(file_name, name), color, label)
+        plotObsVsHeight(obs_data, simulation_results, plots_folder, \
+            "{:s}_{:s}_height".format(file_name, name), color_sim=color, label_sim=label)
+
+    constructConstants(values, obs_data, variables, fixed_values, dir_path=plots_folder, \
+        file_name="{:s}_sim_fit_dynesty_{:s}.json".format(file_name, name))
+
+
+
 def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, output_folder='', file_name='', log_file='', cores=None, save_backup=False, finish_run=False, \
     n_band_samples=None):
     """ Plot the dynesty results (trace plots, corner plots) and save them.
@@ -2091,6 +2150,11 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
 
     if not DYNESTY_FOUND:
         print("Dynesty package not found. Install dynesty to use the Dynesty functions.")
+        return
+
+    # Dynesty gives the rejected samples a log likelihood of -1e300 instead of -inf
+    if not np.any(np.asarray(dynesty_run_results.logl) > -1e299):
+        print("None of the samples could be simulated yet, so there are no results to plot")
         return
 
     if log_file == '':
@@ -2327,7 +2391,7 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
     for i in range(len(best_guess)):
         print(variables[i],':\t', best_guess[i])
     # print('logL:', dynesty_run_results.logl[sim_num])
-    best_guess_logL = logLikelihoodDynesty(dynesty_run_results.samples[sim_num], obs_data, flags_dict, fixed_values, timeout=20)
+    best_guess_logL = logLikelihoodDynesty(dynesty_run_results.samples[sim_num], obs_data, flags_dict, fixed_values)
     print('logL:', best_guess_logL, ' dynesty logL:', dynesty_run_results.logl[sim_num])
 
     real_logL = None
@@ -2365,7 +2429,7 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
             if 'log' in flags_dict_real[variable]:
                 flags_dict_real[variable] = [flag for flag in flags_dict_real[variable] if flag != 'log']
 
-        real_logL = logLikelihoodDynesty(guess_real, obs_data, flags_dict_real, fixed_values_real, timeout=20)
+        real_logL = logLikelihoodDynesty(guess_real, obs_data, flags_dict_real, fixed_values_real)
         diff_logL = best_guess_logL - real_logL
         # use logLikelihoodDynesty to compute the logL
         print('REAL logL:', real_logL)
@@ -2668,48 +2732,6 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
     # approx_modes = [approximate_mode_1d(samples_equal[:, d]) for d in range(ndim)]
     # approx_modes_all = [approximate_mode_1d(all_samples[:, d]) for d in range(ndim)]
 
-    ### MODE PLOT and json ###
-
-    approx_mode_obj_plot = runSimulationDynesty(approx_modes_all, obs_data, variables, fixed_values)
-
-    # Plot the data with residuals and the best fit
-    if usg_input:
-        plotUSGSimulation(obs_data, approx_mode_obj_plot, os.path.join(output_folder, 'fit_plots'), \
-            file_name + '_mode', color_sim='red', label_sim='Mode')
-    else:
-        plotSimVsObsResiduals(obs_data, approx_mode_obj_plot, output_folder +os.sep+ 'fit_plots', file_name+'_mode','red', 'Mode')
-        plotObsVsHeight(obs_data, approx_mode_obj_plot, output_folder +os.sep+ 'fit_plots', file_name + "_mode_height", color_sim='red', label_sim='Mode')
-
-    _ = constructConstants(approx_modes_all, obs_data, variables, fixed_values, dir_path=output_folder +os.sep+ 'fit_plots', file_name= file_name + '_sim_fit_dynesty_mode.json')
-
-    ### MEAN PLOT and json ###
-
-    mean_obj_plot = runSimulationDynesty(all_samples_mean, obs_data, variables, fixed_values)
-
-    # Plot the data with residuals and the best fit
-    if usg_input:
-        plotUSGSimulation(obs_data, mean_obj_plot, os.path.join(output_folder, 'fit_plots'), \
-            file_name + '_mean', color_sim='blue', label_sim='Mean')
-    else:
-        plotSimVsObsResiduals(obs_data, mean_obj_plot, output_folder +os.sep+ 'fit_plots', file_name+'_mean','blue', 'Mean')
-        plotObsVsHeight(obs_data, mean_obj_plot, output_folder +os.sep+ 'fit_plots', file_name + "_mean_height", color_sim='blue', label_sim='Mean')
-
-    _ = constructConstants(all_samples_mean, obs_data, variables, fixed_values, dir_path=output_folder +os.sep+ 'fit_plots', file_name= file_name + '_sim_fit_dynesty_mean.json')
-
-    ### MEDIAN PLOT and json ###
-
-    median_obj_plot = runSimulationDynesty(all_samples_median, obs_data, variables, fixed_values)
-
-    # Plot the data with residuals and the best fit
-    if usg_input:
-        plotUSGSimulation(obs_data, median_obj_plot, os.path.join(output_folder, 'fit_plots'), \
-            file_name + '_median', color_sim='cornflowerblue', label_sim='Median')
-    else:
-        plotSimVsObsResiduals(obs_data, median_obj_plot, output_folder +os.sep+ 'fit_plots', file_name+'_median','cornflowerblue', 'Median')
-        plotObsVsHeight(obs_data, median_obj_plot, output_folder +os.sep+ 'fit_plots', file_name + "_median_height", color_sim='cornflowerblue', label_sim='Median')
-
-    _ = constructConstants(all_samples_median, obs_data, variables, fixed_values, dir_path=output_folder +os.sep+ 'fit_plots', file_name= file_name + '_sim_fit_dynesty_median.json')
-
     # Plot the wake of the best fit with the noise of the best sample
     if 'wake' in getattr(obs_data, 'fit_data', DEFAULT_FIT_DATA):
         obs_data.noise_wake = dict(fixed_values, **dict(zip(variables, best_guess)))['noise_wake']
@@ -2721,6 +2743,19 @@ def plotDynestyResults(dynesty_run_results, obs_data, flags_dict, fixed_values, 
     elif getattr(obs_data, 'wake_profiles', None):
         plotPredictedWake(obs_data, best_guess, variables, fixed_values, \
             os.path.join(output_folder, 'fit_plots'), file_name + '_best_fit', log_file_path=log_file)
+
+    ### PLOTS and json files of the mode, the mean and the median ###
+
+    for summary_name, summary_values, summary_color in [('mode', approx_modes_all, 'red'), \
+        ('mean', all_samples_mean, 'blue'), ('median', all_samples_median, 'cornflowerblue')]:
+
+        try:
+            plotSummarySample(obs_data, summary_values, variables, fixed_values, output_folder, file_name, \
+                summary_name, summary_color)
+
+        # The parameters may not be possible together, as none of them is a sample
+        except Exception as e:
+            print("The {:s} of the parameters could not be plotted: {}".format(summary_name, e))
 
     ### PLOT JSON DATA VS OBS ###
 

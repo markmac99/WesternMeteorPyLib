@@ -4,9 +4,11 @@ from __future__ import print_function, division, absolute_import
 
 import contextlib
 import glob
+import hashlib
 import io
 import os
 import re
+import shutil
 
 import numpy as np
 import scipy.linalg
@@ -14,7 +16,8 @@ import scipy.optimize
 import scipy.signal
 
 from wmpl.MetSim.GUI import loadWakeFile, wakeStation
-from wmpl.Utils.Math import scaleByNoise
+from wmpl.Utils.Math import angleBetweenSphericalCoords, scaleByNoise
+from wmpl.Utils.Pickling import loadPickle
 
 
 # Part of the wake which is compared with the simulation, behind and in front of the leading fragment (m)
@@ -39,6 +42,12 @@ WAKE_BACKGROUND_SIGMA = 5.0
 # Number of fitted profiles
 WAKE_N_PROFILES = 10
 
+# Largest median angle between the leading fragments in the wake files and the picks of the meteor (deg)
+WAKE_MAX_SEPARATION = 0.1
+
+# Folder in the output folder to which the wake files are copied
+WAKE_COPY_FOLDER = 'wake_files'
+
 # Fewest points of a profile
 WAKE_MIN_POINTS = 20
 
@@ -58,9 +67,6 @@ WAKE_PSF_MIN_POINTS = 8
 
 # Longest time step of a simulation with the wake (s)
 WAKE_MAX_DT = 0.005
-
-# Factor by which the simulations with the wake may take longer
-WAKE_TIMEOUT_FACTOR = 3
 
 # Usual relative error of the wake, and its range if it is not in the prior file
 WAKE_NOISE = 0.2
@@ -519,7 +525,7 @@ def findWakeFiles(traj, wake_dir):
     """
 
     wake_files = []
-    for file_path in sorted(glob.glob(os.path.join(wake_dir, 'wid_*_*.txt'))):
+    for file_path in sorted(glob.glob(os.path.join(glob.escape(wake_dir), 'wid_*_*.txt'))):
 
         # Take the site as loadWakeFile does, without the zeros in front, and skip the copies of the files
         match = re.match(r'wid_(\d+)_\d+\.txt$', os.path.basename(file_path))
@@ -527,6 +533,150 @@ def findWakeFiles(traj, wake_dir):
             wake_files.append(file_path)
 
     return wake_files
+
+
+
+def isWakeOfTrajectory(traj, wake_files):
+    """ Check that the wake was measured on the meteor of the trajectory. The wake files only have the numbers
+        of the site and the frame, so the directions of the leading fragment are compared with the picks. They
+        have to agree for one site, as the picks of the other one can be from a different plate.
+
+    Arguments:
+        traj: [Trajectory object] Trajectory.
+        wake_files: [list of str] Paths to the wake files of the sites in the trajectory.
+
+    Return:
+        [bool] True if the leading fragments are on the track of the meteor.
+    """
+
+    separations = {}
+    for file_path in wake_files:
+
+        site_id = str(int(os.path.basename(file_path).split('_')[1]))
+        obs = wakeStation(traj, site_id)
+
+        with open(file_path) as f:
+            for line in f:
+                values = line.split()
+                if len(values) and (values[0] == '0'):
+
+                    # The files have the zenith angle, and the azimuth +N of due E
+                    elev = np.pi/2 - np.radians(float(values[1]))
+                    azim = np.pi/2 - np.radians(float(values[2]))
+                    if np.isfinite(elev) and np.isfinite(azim):
+                        separations.setdefault(site_id, []).append(np.min(angleBetweenSphericalCoords(elev, \
+                            azim, np.array(obs.elev_data), np.array(obs.azim_data))))
+
+    return any([np.degrees(np.median(site)) < WAKE_MAX_SEPARATION for site in separations.values()])
+
+
+
+def findWakeFolder(file_paths):
+    """ Find the folder with the wake files of an event, in the folders of its pickle files and in all their
+        subfolders. In an output folder, it is the copy of the files which the last run used.
+
+    Arguments:
+        file_paths: [list of str] Paths to the files with the observations.
+
+    Return:
+        [str] Path to the folder, an empty string if there is none.
+    """
+
+    # Find all folders with wake files
+    folders = []
+    for file_path in file_paths:
+        event_folder = os.path.dirname(file_path) or '.'
+        for folder, subfolders, names in os.walk(event_folder):
+
+            # Skip the copies in the output folders of other runs
+            if (folder != event_folder) and (WAKE_COPY_FOLDER in subfolders):
+                subfolders.remove(WAKE_COPY_FOLDER)
+
+            if any([name.startswith('wid_') for name in names]) and (folder not in folders):
+                folders.append(folder)
+
+    if not folders:
+        return ""
+
+    # Take the folders with the wake of this meteor, and those with the same files only once
+    wake_folders = {}
+    for file_path in [path for path in file_paths if path.endswith('.pickle')]:
+
+        # Use the first trajectory which has the sites of the wake
+        if wake_folders:
+            break
+
+        traj = loadPickle(*os.path.split(file_path))
+        for folder in sorted(folders):
+
+            wake_files = findWakeFiles(traj, folder)
+            if wake_files and isWakeOfTrajectory(traj, wake_files):
+
+                if os.path.basename(folder) == WAKE_COPY_FOLDER:
+                    return folder
+
+                wake_folders.setdefault(wakeFilesHash(wake_files), folder)
+
+    if not wake_folders:
+        print("NOTE: The wake files in {:s} are not used, as they do not have the sites or the track of this " \
+            "meteor. Use --wake if they belong to it.".format(", ".join(sorted(folders))))
+        return ""
+
+    if len(wake_folders) > 1:
+        raise WakeError("There are several folders with the wake: {:s}. Choose one with --wake.".format( \
+            ", ".join(wake_folders.values())))
+
+    return list(wake_folders.values())[0]
+
+
+
+def copyWakeFiles(wake_files, out_folder):
+    """ Copy the wake files to the output folder, so that the run can be resumed and plotted without the
+        original ones, e.g. on another computer.
+
+    Arguments:
+        wake_files: [list of str] Paths to the files, which are all in the same folder.
+        out_folder: [str] Path to the output folder.
+    """
+
+    # The files are found without a copy if they are already in the output folder
+    wake_dir, out_dir = [os.path.join(os.path.realpath(folder), '') for folder in \
+        (os.path.dirname(wake_files[0]), out_folder)]
+    if wake_dir.startswith(out_dir):
+        return
+
+    copy_folder = os.path.join(out_folder, WAKE_COPY_FOLDER)
+    os.makedirs(copy_folder, exist_ok=True)
+
+    # Remove the files of an earlier run with another wake
+    names = [os.path.basename(file_path) for file_path in wake_files]
+    for file_path in glob.glob(os.path.join(glob.escape(copy_folder), 'wid_*')):
+        if os.path.basename(file_path) not in names:
+            os.remove(file_path)
+
+    for file_path in wake_files:
+        shutil.copy(file_path, copy_folder)
+
+    print("Wake files copied to output folder:", copy_folder)
+
+
+
+def wakeFilesHash(wake_files):
+    """ Compute a hash of the content of the wake files.
+
+    Arguments:
+        wake_files: [list of str] Paths to the files.
+
+    Return:
+        [str] Hash.
+    """
+
+    content = hashlib.md5()
+    for file_path in wake_files:
+        with open(file_path, 'rb') as f:
+            content.update(f.read())
+
+    return content.hexdigest()
 
 
 
@@ -547,7 +697,8 @@ def loadWakeProfiles(traj, wake_dir, psf=None, n_profiles=WAKE_N_PROFILES):
     """
 
     profiles = []
-    for file_path in findWakeFiles(traj, wake_dir):
+    wake_files = findWakeFiles(traj, wake_dir)
+    for file_path in wake_files:
 
         # Load the file without its messages
         with contextlib.redirect_stdout(io.StringIO()):
@@ -572,6 +723,11 @@ def loadWakeProfiles(traj, wake_dir, psf=None, n_profiles=WAKE_N_PROFILES):
 
         profiles.append(WakeProfile(container.site_id, container.frame_n, height, length[used], \
             intensity[used]))
+
+    if len(profiles) < len(wake_files):
+        print("NOTE: {:d} of {:d} wake files are not used, as they are empty, have no light or have fewer " \
+            "than {:d} points near the leading fragment.".format(len(wake_files) - len(profiles), \
+            len(wake_files), WAKE_MIN_POINTS))
 
     # Measure the noise and the point spread function of every site
     for site_id in sorted(set([profile.site_id for profile in profiles])):
